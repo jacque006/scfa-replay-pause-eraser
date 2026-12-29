@@ -17,7 +17,7 @@
 //!   u32 + blob   scenario (a serialized Lua table)
 //!   u8           number of players and observers; for each:
 //!                  cstring  name
-//!                  u32      player id
+//!                  i32      how many times they may pause, or -1 for no limit
 //!   u8           cheats enabled
 //!   u8           number of armies; for each:
 //!                  u32 + blob  army settings (a serialized Lua table)
@@ -72,8 +72,11 @@ fn read_header(r: &mut Reader) -> Result<(Vec<Player>, Vec<Army>)> {
     let mut players = Vec::new();
     for _ in 0..r.u8()? {
         let name = r.cstring()?;
-        r.u32()?;
-        players.push(Player { name });
+        let pauses_allowed = r.u32()? as i32;
+        players.push(Player {
+            name,
+            pauses_allowed,
+        });
     }
 
     r.u8()?; // cheats enabled

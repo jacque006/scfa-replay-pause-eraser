@@ -1,5 +1,6 @@
 //! Runs the built program the way a player would.
 
+use scfa_replay_pause_eraser::erase_pauses;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -34,13 +35,13 @@ fn writes_nopause_file_next_to_input() {
     assert!(out.status.success(), "{}", text(&out.stderr));
 
     let written = fs::read(dir.join("game.nopause.SCFAReplay")).unwrap();
-    assert_eq!(written.len(), SAMPLE.len() - 12 * 3);
+    assert_eq!(written, erase_pauses(SAMPLE).unwrap().0);
     // The input is untouched.
     assert_eq!(fs::read(dir.join("game.SCFAReplay")).unwrap(), SAMPLE);
 
     let stdout = text(&out.stdout);
     assert!(
-        stdout.contains("removed 6 pause requests, 6 resumes"),
+        stdout.contains("removed 6 pause requests, 26 beats"),
         "{stdout}"
     );
     assert!(stdout.contains("--strip-private"), "{stdout}");
@@ -126,7 +127,15 @@ fn strip_private_removes_the_player_name() {
     let out = pipe(&["--strip-private", "-"], SAMPLE);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(!out.stdout.windows(14).any(|w| w == b"jacque006-loud"));
-    assert!(text(&out.stderr).contains("Replaced 1 player name"));
+    assert!(text(&out.stderr).contains("Replaced the player names"));
+}
+
+#[test]
+fn strip_private_warns_about_names_that_are_left() {
+    let chat = b"\x16\x12\0jacque006-loud\0";
+    let out = pipe(&["--strip-private", "-"], &[SAMPLE, chat].concat());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("Warning: 1 of the player names"));
 }
 
 #[test]

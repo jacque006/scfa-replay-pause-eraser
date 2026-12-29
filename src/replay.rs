@@ -30,6 +30,8 @@ pub struct Replay {
 pub struct Player {
     /// The name, without the zero byte that ends it.
     pub name: Range<usize>,
+    /// How many times they may pause the game. Negative means no limit.
+    pub pauses_allowed: i32,
 }
 
 /// An army, played by a human or by the computer.
@@ -50,11 +52,21 @@ pub struct Command {
     pub bytes: Range<usize>,
 }
 
+/// One beat of time passed: a tenth of a second of game time, unless the game
+/// is paused.
+pub const ADVANCE: u8 = 0;
+/// Names the player that the following commands come from.
+pub const SET_COMMAND_SOURCE: u8 = 1;
+/// A player left the game.
+pub const COMMAND_SOURCE_TERMINATED: u8 = 2;
+/// A checksum of the game at a given beat. When playing a replay, the game
+/// compares it with its own and warns about a desync if they differ.
+pub const VERIFY_CHECKSUM: u8 = 3;
 /// A player asked to pause the game.
 pub const REQUEST_PAUSE: u8 = 4;
 /// A player resumed the game.
 pub const RESUME: u8 = 5;
-/// While paused, a player advanced the game by one tick.
+/// A player let a paused game run for one beat.
 pub const SINGLE_STEP: u8 = 6;
 /// Sets a named value on a unit, e.g. the `CustomName` of a player's commander.
 pub const PROCESS_INFO_PAIR: u8 = 11;

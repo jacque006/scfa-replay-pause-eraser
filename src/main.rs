@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-use scfa_replay_pause_eraser::privacy::placeholder_name;
-use scfa_replay_pause_eraser::{Options, Report, erase_pauses};
+use scfa_replay_pause_eraser::privacy::strip_private;
+use scfa_replay_pause_eraser::replay::ParseError;
+use scfa_replay_pause_eraser::{Removed, erase_pauses};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -19,9 +20,6 @@ Options:
   -o, --output <file>   where to write the result, or - for standard output.
                         Default: <replay name>.nopause.SCFAReplay next to the input,
                         or standard output when reading standard input.
-      --keep-single-step
-                        keep single-step commands (stepping one tick while paused).
-                        By default they are removed along with the pauses.
       --strip-private   replace player and observer names with \"Player 1\", \"Player 2\", ...
   -f, --force           overwrite the output file if it already exists
   -h, --help            show this help
@@ -33,7 +31,7 @@ struct Args {
     input: String,
     output: Option<String>,
     force: bool,
-    options: Options,
+    strip_private: bool,
 }
 
 fn main() -> ExitCode {
@@ -59,7 +57,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
     let mut input = None;
     let mut output = None;
     let mut force = false;
-    let mut options = Options::default();
+    let mut strip_private = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -75,8 +73,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
                 output = Some(args.next().ok_or("--output needs a file name")?);
             }
             "-f" | "--force" => force = true,
-            "--keep-single-step" => options.keep_single_step = true,
-            "--strip-private" => options.strip_private = true,
+            "--strip-private" => strip_private = true,
             _ if arg.starts_with('-') && arg != "-" => {
                 return Err(format!("unknown option {arg}"));
             }
@@ -90,7 +87,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
         input,
         output,
         force,
-        options,
+        strip_private,
     }))
 }
 
@@ -105,8 +102,12 @@ fn run(args: &Args) -> Result<(), String> {
         fs::read(&args.input).map_err(|e| format!("could not read {}: {e}", args.input))?
     };
 
-    let (out, report) = erase_pauses(&data, &args.options)
-        .map_err(|e| format!("{} does not look like a valid replay: {e}", args.input))?;
+    let invalid = |e: ParseError| format!("{} does not look like a valid replay: {e}", args.input);
+    let (mut out, removed) = erase_pauses(&data).map_err(invalid)?;
+    let mut names_left = 0;
+    if args.strip_private {
+        (out, names_left) = strip_private(&out).map_err(invalid)?;
+    }
 
     let output = match (&args.output, args.input.as_str()) {
         (Some(output), _) => output.clone(),
@@ -127,7 +128,11 @@ fn run(args: &Args) -> Result<(), String> {
         write_file(&args.input, &output, &out, args.force)?;
     }
 
-    for line in summary(&output, &report) {
+    let messages = [
+        pauses_message(&output, &removed),
+        privacy_message(args.strip_private, names_left),
+    ];
+    for line in messages {
         if to_stdout {
             eprintln!("{line}");
         } else {
@@ -172,48 +177,41 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn summary(output: &str, report: &Report) -> Vec<String> {
+fn pauses_message(output: &str, removed: &Removed) -> String {
     let destination = if output == "-" {
         "standard output"
     } else {
         output
     };
-    let mut lines = vec![format!(
-        "Wrote {destination}: removed {}, {}, and {}.",
-        count(report.pause_requests_removed, "pause request"),
-        count(report.resumes_removed, "resume"),
-        count(report.single_steps_removed, "single step"),
-    )];
-    if report.resumes_kept > 0 {
-        lines.push(format!(
-            "Kept {} with no pause before it (likely the game starting).",
-            count(report.resumes_kept, "resume"),
-        ));
+    if *removed == Removed::default() {
+        return format!("Wrote {destination}: there were no pauses to remove.");
     }
-    let names = count(report.player_names, "player name");
-    if report.names_stripped {
-        lines.push(format!(
-            "Replaced {names}, using \"{}\" onward.",
-            placeholder_name(0)
-        ));
-        if report.names_left > 0 {
-            lines.push(format!(
-                "Warning: {} of the original player names can still be found \
-                 in the file. Do not share it without checking.",
-                report.names_left,
-            ));
-        }
-    } else if report.player_names > 0 {
-        lines.push(format!(
-            "Privacy: this replay still contains {names}. To replace them, \
-             run again with --strip-private. Otherwise, only share it if you are \
-             fine with those names being seen."
-        ));
-    }
-    lines
+    format!(
+        "Wrote {destination}: removed {}, {} that passed while paused, \
+         and {} after the first pause.",
+        count(removed.pause_requests, "pause request"),
+        count(removed.paused_beats, "beat"),
+        count(removed.checksums, "checksum"),
+    )
 }
 
-/// `count(1, "resume")` is "1 resume"; `count(2, "resume")` is "2 resumes".
+fn privacy_message(names_stripped: bool, names_left: usize) -> String {
+    if !names_stripped {
+        "Privacy: the replay contains player names. To replace them before sharing it, \
+         run again with --strip-private."
+            .to_string()
+    } else if names_left == 0 {
+        "Replaced the player names with \"Player 1\", \"Player 2\", and so on.".to_string()
+    } else {
+        format!(
+            "Warning: {} of the player names can still be found in the replay, in places \
+             that --strip-private does not change, such as lobby settings and chat.",
+            names_left
+        )
+    }
+}
+
+/// `count(1, "beat")` is "1 beat"; `count(2, "beat")` is "2 beats".
 fn count(n: usize, thing: &str) -> String {
     if n == 1 {
         format!("1 {thing}")

@@ -70,7 +70,7 @@ pub fn strip_private(data: &[u8]) -> Result<(Vec<u8>, usize), ParseError> {
 }
 
 /// The name that replaces the name of the player at `index`.
-pub fn placeholder_name(index: usize) -> String {
+fn placeholder_name(index: usize) -> String {
     format!("Player {}", index + 1)
 }
 

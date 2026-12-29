@@ -1,13 +1,15 @@
-//! Removes pause commands from Supreme Commander: Forged Alliance replays.
+//! Removes pauses from Supreme Commander: Forged Alliance replays.
 //!
-//! A replay is a header followed by a list of commands. Pausing and resuming
-//! the game are recorded as their own tiny commands that carry no data and do
-//! not change the game simulation. This tool copies the replay unchanged,
-//! except that it leaves each pause, and the resume that ends it, out.
-//! See [`erase_pauses`].
+//! A replay is a header followed by a list of commands: what each player did,
+//! and one `Advance` command for every beat of time that passed. While the
+//! game is paused it keeps recording beats, but the game stands still. So a
+//! pause is the request to pause, the resume, and all the beats in between.
+//! If those beats were left in, they would be played as normal game time, and
+//! every later order would come too late.
 //!
-//! The rest is in `privacy`, which can replace player names, `replay`, which
-//! describes where the parts of a replay are, and `reader`, which finds them.
+//! See [`erase_pauses`]. The rest is in `privacy`, which can replace player
+//! names, `replay`, which describes where the parts of a replay are, and
+//! `reader`, which finds them.
 
 #![forbid(unsafe_code)]
 
@@ -19,89 +21,127 @@ pub mod replay;
 /// function here instead. See `src/replay.rs`.
 pub use reader::read_replay;
 
-use privacy::strip_private;
-use replay::{ParseError, REQUEST_PAUSE, RESUME, SINGLE_STEP};
+use replay::{
+    ADVANCE, COMMAND_SOURCE_TERMINATED, ParseError, REQUEST_PAUSE, RESUME, Replay,
+    SET_COMMAND_SOURCE, SINGLE_STEP, VERIFY_CHECKSUM,
+};
 
-#[derive(Default)]
-pub struct Options {
-    /// Keep `SingleStep` commands instead of removing them.
-    pub keep_single_step: bool,
-    /// Also replace player names. See [`privacy::strip_private`].
-    pub strip_private: bool,
-}
-
-/// What [`erase_pauses`] did.
+/// What [`erase_pauses`] left out.
 #[derive(Debug, Default, PartialEq)]
-pub struct Report {
-    pub pause_requests_removed: usize,
-    pub resumes_removed: usize,
-    pub single_steps_removed: usize,
-    /// Resumes with no pause before them. These are kept: the sample replay
-    /// has one at the very start, likely the game starting, and removing it
-    /// could stop the replay from playing.
-    pub resumes_kept: usize,
-    /// How many human player and observer names the replay contains.
-    pub player_names: usize,
-    /// Whether those names were replaced.
-    pub names_stripped: bool,
-    /// After replacing, how many of the original names could still be found
-    /// somewhere in the file. Should always be 0.
-    pub names_left: usize,
+pub struct Removed {
+    /// Requests to pause the game.
+    pub pause_requests: usize,
+    /// Beats that passed while the game was paused.
+    pub paused_beats: usize,
+    /// Checksums that came after the first of those beats.
+    pub checksums: usize,
 }
 
-/// Returns a copy of `data` with the pause commands left out.
+/// Returns a copy of `data` without its pauses, and what was left out.
 ///
-/// Every pause request is removed, along with the resume that ends it.
-/// A resume that does not follow a pause request is kept. Single steps are
-/// removed unless `keep_single_step` is set. The header and every other
-/// command are copied byte for byte.
-///
-/// The result is parsed again before it is returned, so a malformed output
-/// is reported as an error instead of being written.
-pub fn erase_pauses(data: &[u8], options: &Options) -> Result<(Vec<u8>, Report), ParseError> {
+/// The header and all other commands are copied byte for byte.
+pub fn erase_pauses(data: &[u8]) -> Result<(Vec<u8>, Removed), ParseError> {
     let replay = read_replay(data)?;
-    let mut report = Report {
-        player_names: replay.players.len(),
-        ..Report::default()
-    };
-
+    let mut game = Game::new(&replay);
+    let mut removed = Removed::default();
     let mut out = data[..replay.header_end].to_vec();
 
-    let mut paused = false;
     for command in &replay.commands {
-        let remove = match command.kind {
-            REQUEST_PAUSE => {
-                report.pause_requests_removed += 1;
-                paused = true;
-                true
-            }
-            RESUME if paused => {
-                report.resumes_removed += 1;
-                paused = false;
-                true
-            }
-            RESUME => {
-                report.resumes_kept += 1;
-                false
-            }
-            SINGLE_STEP if !options.keep_single_step => {
-                report.single_steps_removed += 1;
-                true
-            }
-            _ => false,
+        let bytes = &data[command.bytes.clone()];
+
+        let keep = match command.kind {
+            // Pausing, and stepping through a pause one beat at a time.
+            REQUEST_PAUSE | SINGLE_STEP => false,
+            // Resuming. The game also writes this once for each player when it
+            // starts. Nothing is paused then, and those are kept.
+            RESUME => !game.is_paused(),
+            // A beat of time. It is left out if the game stood still.
+            ADVANCE => !game.stands_still(),
+            // A checksum is for one numbered beat. The numbers are no longer
+            // right once beats have been left out.
+            VERIFY_CHECKSUM => removed.paused_beats == 0,
+            // Everything else is what the players did.
+            _ => true,
         };
-        if !remove {
-            out.extend_from_slice(&data[command.bytes.clone()]);
+
+        if keep {
+            out.extend_from_slice(bytes);
+        } else {
+            match command.kind {
+                REQUEST_PAUSE => removed.pause_requests += 1,
+                ADVANCE => removed.paused_beats += 1,
+                VERIFY_CHECKSUM => removed.checksums += 1,
+                _ => {}
+            }
+        }
+
+        game.follow(command.kind, bytes);
+    }
+
+    // Read the result back, so that a malformed replay is never written.
+    read_replay(&out)?;
+    Ok((out, removed))
+}
+
+/// Follows whether the game is paused, by the game's own rules.
+struct Game {
+    /// Who sent the current command: a position in the list of players.
+    player: u8,
+    /// Who paused the game, or `None` while it is running.
+    paused_by: Option<u8>,
+    /// Whether the next beat runs even if the game is paused.
+    single_step: bool,
+    /// How many more times each player may pause. Negative means no limit.
+    pauses_left: Vec<i32>,
+}
+
+impl Game {
+    fn new(replay: &Replay) -> Self {
+        Game {
+            player: u8::MAX, // nobody yet
+            paused_by: None,
+            single_step: false,
+            pauses_left: replay.players.iter().map(|p| p.pauses_allowed).collect(),
         }
     }
 
-    if options.strip_private {
-        let (stripped, names_left) = strip_private(&out)?;
-        out = stripped;
-        report.names_stripped = true;
-        report.names_left = names_left;
+    fn is_paused(&self) -> bool {
+        self.paused_by.is_some()
     }
 
-    read_replay(&out)?;
-    Ok((out, report))
+    /// Whether the next beat passes without anything happening in the game.
+    fn stands_still(&self) -> bool {
+        self.is_paused() && !self.single_step
+    }
+
+    /// Takes in the next command of the replay.
+    fn follow(&mut self, kind: u8, bytes: &[u8]) {
+        match kind {
+            // The player is in the first byte after the type and length.
+            SET_COMMAND_SOURCE => self.player = bytes.get(3).copied().unwrap_or(u8::MAX),
+            REQUEST_PAUSE => self.request_pause(),
+            RESUME => self.paused_by = None,
+            SINGLE_STEP if self.is_paused() => self.single_step = true,
+            ADVANCE => self.single_step = false,
+            // A pause ends when the player who asked for it leaves.
+            COMMAND_SOURCE_TERMINATED if self.paused_by == Some(self.player) => {
+                self.paused_by = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// The game ignores a request while it is already paused, and from a
+    /// player who has no pauses left.
+    fn request_pause(&mut self) {
+        if self.is_paused() {
+            return;
+        }
+        match self.pauses_left.get_mut(usize::from(self.player)) {
+            None | Some(0) => return,
+            Some(left) if *left > 0 => *left -= 1,
+            Some(_) => {}
+        }
+        self.paused_by = Some(self.player);
+    }
 }
