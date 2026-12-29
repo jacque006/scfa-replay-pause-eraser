@@ -2,6 +2,8 @@
 name = "scfa-replay-pause-eraser"
 version = "0.1.0"
 edition = "2024"
+description = "Removes pauses from Supreme Commander: Forged Alliance replays"
+license = "Unlicense"
 
+# None, so that everything this tool does can be read in src/.
 [dependencies]
-faf-replay-parser = "0.6.0"
