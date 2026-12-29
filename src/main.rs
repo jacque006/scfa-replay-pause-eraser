@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-use scfa_replay_pause_eraser::{Options, Report, erase_pauses, placeholder_name};
+use scfa_replay_pause_eraser::privacy::placeholder_name;
+use scfa_replay_pause_eraser::{Options, Report, erase_pauses};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};

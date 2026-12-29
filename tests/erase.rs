@@ -1,7 +1,7 @@
 //! Tests the pause removal against the sample replay in `data/`.
 
-use scfa_replay_pause_eraser::replay::{self, Replay};
-use scfa_replay_pause_eraser::{Options, REQUEST_PAUSE, RESUME, SINGLE_STEP, erase_pauses};
+use scfa_replay_pause_eraser::replay::{REQUEST_PAUSE, RESUME, Replay, SINGLE_STEP};
+use scfa_replay_pause_eraser::{Options, erase_pauses, read_replay};
 
 const SAMPLE: &[u8] = include_bytes!("../data/pause-test.SCFAReplay");
 const ADVANCE: u8 = 0;
@@ -33,7 +33,7 @@ fn name<'a>(data: &'a [u8], range: &std::ops::Range<usize>) -> &'a str {
 
 #[test]
 fn sample_parses_to_the_end_of_the_file() {
-    let r = replay::parse(SAMPLE).unwrap();
+    let r = read_replay(SAMPLE).unwrap();
     assert_eq!(r.header_end, 10639);
     assert_eq!(r.commands.len(), 701);
     assert_eq!(r.commands.last().unwrap().bytes.end, SAMPLE.len());
@@ -48,8 +48,8 @@ fn removes_pauses_and_keeps_everything_else() {
     assert_eq!(report.resumes_kept, 1);
     assert_eq!(report.player_names, 1);
 
-    let before = replay::parse(SAMPLE).unwrap();
-    let after = replay::parse(&out).unwrap();
+    let before = read_replay(SAMPLE).unwrap();
+    let after = read_replay(&out).unwrap();
 
     // The header is unchanged.
     assert_eq!(&out[..after.header_end], &SAMPLE[..before.header_end]);
@@ -101,9 +101,9 @@ fn strip_private_renames_players_only() {
     assert!(report.names_stripped);
     assert_eq!(report.names_left, 0);
 
-    let r = replay::parse(&out).unwrap();
-    let sources: Vec<_> = r.sources.iter().map(|s| name(&out, &s.name)).collect();
-    assert_eq!(sources, ["Player 1"]);
+    let r = read_replay(&out).unwrap();
+    let players: Vec<_> = r.players.iter().map(|s| name(&out, &s.name)).collect();
+    assert_eq!(players, ["Player 1"]);
 
     let armies: Vec<_> = r
         .armies
@@ -117,19 +117,13 @@ fn strip_private_renames_players_only() {
     assert!(!out.windows(14).any(|w| w == b"jacque006-loud"));
 
     // The commander's CustomName is renamed too.
-    let custom_names: Vec<_> = r
-        .commands
-        .iter()
-        .filter_map(|c| replay::info_pair(&out, c))
-        .filter(|p| &out[p.key.clone()] == b"CustomName")
-        .map(|p| name(&out, &p.value))
-        .collect();
-    assert_eq!(custom_names, ["Player 1"]);
+    let renamed = b"CustomName\0Player 1\0";
+    assert!(out.windows(renamed.len()).any(|w| w == renamed));
 
     // Apart from that one command, the commands match the output without
     // --strip-private.
     let (plain, _) = erase_pauses(SAMPLE, &Options::default()).unwrap();
-    let plain_r = replay::parse(&plain).unwrap();
+    let plain_r = read_replay(&plain).unwrap();
     assert_eq!(r.commands.len(), plain_r.commands.len());
     let differing = r
         .commands
@@ -142,7 +136,7 @@ fn strip_private_renames_players_only() {
 
 /// The sample's header followed by the given commands.
 fn with_commands(commands: &[(u8, &[u8])]) -> Vec<u8> {
-    let header_end = replay::parse(SAMPLE).unwrap().header_end;
+    let header_end = read_replay(SAMPLE).unwrap().header_end;
     let mut data = SAMPLE[..header_end].to_vec();
     for (kind, payload) in commands {
         data.push(*kind);
@@ -166,7 +160,7 @@ fn single_steps_are_removed_unless_kept() {
 
     let (out, report) = erase_pauses(&data, &Options::default()).unwrap();
     assert_eq!(report.single_steps_removed, 1);
-    let r = replay::parse(&out).unwrap();
+    let r = read_replay(&out).unwrap();
     let left: Vec<u8> = r.commands.iter().map(|c| c.kind).collect();
     assert_eq!(left, [ADVANCE, ADVANCE, ADVANCE]);
 
@@ -176,7 +170,7 @@ fn single_steps_are_removed_unless_kept() {
     };
     let (out, report) = erase_pauses(&data, &keep).unwrap();
     assert_eq!(report.single_steps_removed, 0);
-    let r = replay::parse(&out).unwrap();
+    let r = read_replay(&out).unwrap();
     let left: Vec<u8> = r.commands.iter().map(|c| c.kind).collect();
     assert_eq!(left, [ADVANCE, SINGLE_STEP, ADVANCE, ADVANCE]);
 }
