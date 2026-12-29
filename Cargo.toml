@@ -5,6 +5,5 @@ edition = "2024"
 description = "Removes pauses from Supreme Commander: Forged Alliance replays"
 license = "Unlicense"
 
-# No dependencies. The replay reader in src/replay.rs is planned to be
-# replaced by the faf-replay-parser crate once it can be tested.
+# None, so that everything this tool does can be read in src/.
 [dependencies]
